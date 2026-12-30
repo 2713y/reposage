@@ -181,3 +181,21 @@ async def get_trace(
     record = dict(row)
     record["tool_calls"] = json.loads(record.pop("tool_calls_json"))
     return record
+
+
+async def get_daily_token_usage(
+    date_prefix: str | None = None, db_path: Path | None = None
+) -> int:
+    """统计指定 UTC 日期（YYYY-MM-DD）累计消耗的 prompt + completion tokens。"""
+    path = _resolve_db_path(db_path)
+    if not path.is_file():
+        return 0
+    prefix = date_prefix or datetime.now(UTC).strftime("%Y-%m-%d")
+    async with aiosqlite.connect(path) as db:
+        cursor = await db.execute(
+            "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) "
+            "FROM traces WHERE created_at LIKE ?",
+            (f"{prefix}%",),
+        )
+        row = await cursor.fetchone()
+    return int(row[0]) if row and row[0] is not None else 0

@@ -5,15 +5,16 @@ import json
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, Literal
 
 import aiosqlite
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from openai import OpenAIError
 from pydantic import BaseModel, Field, field_validator
 
+from app.agent.graph import run_langgraph_agent_stream
 from app.agent.raw_loop import run_raw_agent_stream
 from app.core.db import (
     add_message,
@@ -22,6 +23,7 @@ from app.core.db import (
     get_trace,
     save_trace,
 )
+from app.core.rate_limit import enforce_chat_limits
 
 router = APIRouter(prefix="/api/v1", tags=["chat"])
 
@@ -31,6 +33,7 @@ class ChatStreamRequest(BaseModel):
 
     question: str = Field(..., min_length=1, max_length=2000)
     session_id: str | None = Field(default=None, max_length=128)
+    engine: Literal["langgraph", "raw"] = "langgraph"
 
     @field_validator("question")
     @classmethod
@@ -47,8 +50,12 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
 
 
 @router.post("/chat/stream")
-async def chat_stream(req: ChatStreamRequest) -> StreamingResponse:
+async def chat_stream(
+    req: ChatStreamRequest, request: Request
+) -> StreamingResponse:
     """流式执行源码排障 Agent 并通过 SSE 推送事件。"""
+    await enforce_chat_limits(request)
+
     session_id = (
         req.session_id.strip()
         if req.session_id and req.session_id.strip()
@@ -56,11 +63,14 @@ async def chat_stream(req: ChatStreamRequest) -> StreamingResponse:
     )
     trace_id = uuid.uuid4().hex
 
-    prior_rows = await get_session_messages(session_id, limit=20)
-    history = [
-        {"role": row["role"], "content": row["content"]}
-        for row in prior_rows
-    ]
+    history: list[dict[str, str]] | None = None
+    if req.engine == "raw":
+        prior_rows = await get_session_messages(session_id, limit=20)
+        history = [
+            {"role": row["role"], "content": row["content"]}
+            for row in prior_rows
+        ]
+
     await ensure_session(session_id, title=req.question[:50])
     await add_message(session_id, "user", req.question)
 
@@ -94,10 +104,17 @@ async def chat_stream(req: ChatStreamRequest) -> StreamingResponse:
             )
             trace_saved = True
 
+        agent_stream = (
+            run_raw_agent_stream(req.question, history=history)
+            if req.engine == "raw"
+            else run_langgraph_agent_stream(req.question, session_id=session_id)
+        )
+
         try:
-            async for event, data in run_raw_agent_stream(
-                req.question, history=history
-            ):
+            async for event, data in agent_stream:
+                if await request.is_disconnected():
+                    status = "cancelled"
+                    break
                 if event == "token":
                     answer_parts.append(data.get("content", ""))
                 elif event == "tool_call":

@@ -8,12 +8,14 @@ from fastapi import FastAPI
 from app.api.chat import router as chat_router
 from app.core.config import get_settings
 from app.core.db import init_db
+from app.core.rate_limit import reset_rate_limiter
 from app.rag.retriever import close_retriever
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """应用启动时初始化 SQLite，退出时释放本地 Qdrant 文件锁。"""
+    reset_rate_limiter()
     await init_db()
     try:
         yield

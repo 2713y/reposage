@@ -293,7 +293,10 @@ async def test_chat_stream_and_trace_endpoints(
 
                 stream_resp = await client.post(
                     "/api/v1/chat/stream",
-                    json={"question": "AsyncClient 默认超时是多少？"},
+                    json={
+                        "question": "AsyncClient 默认超时是多少？",
+                        "engine": "raw",
+                    },
                 )
                 assert stream_resp.status_code == 200
                 assert stream_resp.headers["x-accel-buffering"] == "no"

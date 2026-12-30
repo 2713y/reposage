@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     def resolved_bm25_corpus(self) -> Path:
         return self.resolve_path(self.bm25_corpus_path)
 
+    @property
+    def resolved_checkpoint_db(self) -> Path:
+        return self.resolved_sqlite_db.parent / "langgraph_checkpoints.db"
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
