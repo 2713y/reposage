@@ -21,6 +21,16 @@ _SYSTEM_PROMPT = (
 )
 
 
+def paragraph_gap_prefix(emitted_tail: str, next_text: str) -> str:
+    """确保工具调用前后两段流式正文之间至少隔开一个空行，避免标题与前句黏连。"""
+    if not emitted_tail or not next_text:
+        return ""
+    trailing_nl = len(emitted_tail) - len(emitted_tail.rstrip("\n"))
+    leading_nl = len(next_text) - len(next_text.lstrip("\n"))
+    missing = 2 - (trailing_nl + leading_nl)
+    return "\n" * max(missing, 0)
+
+
 def _create_openai_client() -> AsyncOpenAI:
     settings = get_settings()
     return AsyncOpenAI(
@@ -56,10 +66,20 @@ async def _consume_stream(
             reasoning_parts.append(rc)
 
         if delta.content:
+            chunk_text = delta.content
+            if state.get("needs_paragraph_gap"):
+                prefix = paragraph_gap_prefix(
+                    state.get("emitted_tail", ""), chunk_text
+                )
+                if prefix:
+                    chunk_text = prefix + chunk_text
+                state["needs_paragraph_gap"] = False
+            state["emitted_tail"] = (state.get("emitted_tail", "") + chunk_text)[-2:]
+
             if state["ttft_ms"] is None:
                 state["ttft_ms"] = round((time.perf_counter() - started) * 1000, 2)
             content_parts.append(delta.content)
-            yield ("token", {"content": delta.content})
+            yield ("token", {"content": chunk_text})
 
         if delta.tool_calls:
             for tc_delta in delta.tool_calls:
@@ -107,6 +127,8 @@ async def run_raw_agent_stream(
         "turn_content": "",
         "turn_reasoning": "",
         "turn_tool_calls": {},
+        "emitted_tail": "",
+        "needs_paragraph_gap": False,
     }
     steps_used = 0
     yield ("status", {"step": 0, "message": "正在分析问题..."})
@@ -129,6 +151,8 @@ async def run_raw_agent_stream(
             tool_calls_acc: dict[int, dict[str, str]] = state["turn_tool_calls"]
             if not tool_calls_acc:
                 break
+            if state["emitted_tail"]:
+                state["needs_paragraph_gap"] = True
 
             assistant_tool_calls = [
                 {

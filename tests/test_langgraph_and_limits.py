@@ -205,6 +205,56 @@ async def test_langgraph_three_nodes_and_checkpoint_memory(
         get_settings.cache_clear()
 
 
+async def test_langgraph_inserts_paragraph_gap_after_tools(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "reposage.db"))
+    get_settings.cache_clear()
+
+    fake_model = _FakeChatModel(
+        turns=[
+            AIMessage(
+                content="我先检索文档定位依据。",
+                tool_calls=[
+                    {
+                        "name": "grep_code",
+                        "args": {"pattern": "DEFAULT_TIMEOUT_CONFIG"},
+                        "id": "call_gap_lg",
+                        "type": "tool_call",
+                    }
+                ],
+                usage_metadata={
+                    "input_tokens": 50,
+                    "output_tokens": 10,
+                    "total_tokens": 60,
+                },
+            ),
+            AIMessage(
+                content="## 核实结论\n\n默认值定义于 httpx/_config.py:246。",
+                usage_metadata={
+                    "input_tokens": 90,
+                    "output_tokens": 15,
+                    "total_tokens": 105,
+                },
+            ),
+        ]
+    )
+    monkeypatch.setattr(graph_module, "_create_chat_model", lambda: fake_model)
+
+    try:
+        tokens = [
+            data["content"]
+            async for name, data in run_langgraph_agent_stream(
+                "默认超时？", session_id="sess-gap"
+            )
+            if name == "token"
+        ]
+        combined = "".join(tokens)
+        assert "我先检索文档定位依据。\n\n## 核实结论" in combined
+    finally:
+        get_settings.cache_clear()
+
+
 async def test_langgraph_allowed_tools_and_max_steps(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

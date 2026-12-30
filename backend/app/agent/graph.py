@@ -23,6 +23,7 @@ from langgraph.graph.message import add_messages
 from openai import OpenAIError
 
 from app.agent.citation import audit_citations
+from app.agent.raw_loop import paragraph_gap_prefix
 from app.core.config import get_settings
 from app.tools.registry import CODE_TOOLS_SCHEMA, execute_tool
 
@@ -210,6 +211,8 @@ async def run_langgraph_agent_stream(
     completion_tokens = 0
     llm_steps = 0
     tool_round = 0
+    emitted_tail = ""
+    needs_paragraph_gap = False
 
     yield ("status", {"step": 0, "message": "正在分析问题..."})
 
@@ -233,6 +236,12 @@ async def run_langgraph_agent_stream(
                     chunk = ev["data"].get("chunk")
                     text = _content_to_str(getattr(chunk, "content", ""))
                     if text:
+                        if needs_paragraph_gap:
+                            prefix = paragraph_gap_prefix(emitted_tail, text)
+                            if prefix:
+                                text = prefix + text
+                            needs_paragraph_gap = False
+                        emitted_tail = (emitted_tail + text)[-2:]
                         if ttft_ms is None:
                             ttft_ms = round(
                                 (time.perf_counter() - started) * 1000, 2
@@ -268,6 +277,8 @@ async def run_langgraph_agent_stream(
                     continue
 
                 if ev_type == "on_chain_end" and ev["name"] == "tools":
+                    if emitted_tail:
+                        needs_paragraph_gap = True
                     out = ev["data"].get("output") or {}
                     for tm in out.get("messages") or []:
                         yield (

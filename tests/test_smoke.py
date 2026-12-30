@@ -23,4 +23,15 @@ async def test_health_endpoint() -> None:
     assert body["status"] == "ok"
     assert body["app"] == "RepoSage"
     assert "target_repo_exists" in body
+    assert "rag_index_ready" in body
     assert "llm_configured" in body
+
+
+async def test_index_html_served() -> None:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/")
+
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers.get("content-type", "")
+    assert "RepoSage" in resp.text

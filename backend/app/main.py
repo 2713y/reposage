@@ -2,14 +2,20 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.chat import router as chat_router
 from app.core.config import get_settings
 from app.core.db import init_db
 from app.core.rate_limit import reset_rate_limiter
 from app.rag.retriever import close_retriever
+
+STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
+INDEX_HTML = STATIC_DIR / "index.html"
 
 
 @asynccontextmanager
@@ -35,6 +41,16 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(chat_router)
+    if STATIC_DIR.is_dir():
+        app.mount(
+            "/static", StaticFiles(directory=str(STATIC_DIR)), name="static"
+        )
+
+    @app.get("/", include_in_schema=False)
+    async def index_page() -> FileResponse:
+        if not INDEX_HTML.is_file():
+            raise HTTPException(status_code=404, detail="Frontend not found")
+        return FileResponse(INDEX_HTML)
 
     @app.get("/api/v1/health", tags=["system"])
     async def health_check() -> dict[str, object]:
@@ -43,6 +59,7 @@ def create_app() -> FastAPI:
             "app": settings.app_name,
             "env": settings.app_env,
             "target_repo_exists": settings.resolved_target_repo.exists(),
+            "rag_index_ready": settings.resolved_bm25_corpus.is_file(),
             "llm_configured": bool(
                 settings.llm_api_key
                 and settings.llm_api_key != "your_llm_api_key_here"

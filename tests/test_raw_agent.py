@@ -196,6 +196,43 @@ async def test_raw_agent_multi_step_fragmented_tool_calls(monkeypatch: Any) -> N
     assert "httpx/_config.py:246:" in second_msgs[4]["content"]
 
 
+async def test_raw_agent_inserts_paragraph_gap_after_tools(
+    monkeypatch: Any,
+) -> None:
+    fake_client = _FakeClient(
+        turns=[
+            [
+                _make_chunk(
+                    content="让我先核查仓库配置。",
+                    tool_calls=[
+                        _make_tc_delta(
+                            0,
+                            tc_id="call_gap_1",
+                            name="grep_code",
+                            arguments='{"pattern": "DEFAULT_TIMEOUT_CONFIG"}',
+                        )
+                    ],
+                ),
+                _make_chunk(usage=(40, 10)),
+            ],
+            [
+                _make_chunk(content="## 官方默认值"),
+                _make_chunk(content="\n见 httpx/_config.py:246。"),
+                _make_chunk(usage=(80, 15)),
+            ],
+        ]
+    )
+    monkeypatch.setattr(raw_loop, "_create_openai_client", lambda: fake_client)
+
+    tokens = [
+        data["content"]
+        async for name, data in run_raw_agent_stream("超时默认多少？")
+        if name == "token"
+    ]
+    combined = "".join(tokens)
+    assert "让我先核查仓库配置。\n\n## 官方默认值" in combined
+
+
 async def test_raw_agent_max_steps_circuit_breaker(monkeypatch: Any) -> None:
     fake_client = _FakeClient(
         turns=[
