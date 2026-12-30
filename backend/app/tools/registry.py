@@ -1,14 +1,44 @@
 """工具注册表与异步超时执行封装。"""
 
 import asyncio
+import inspect
 import json
 from collections.abc import Callable
 from typing import Any
 
+from openai import OpenAIError
+
 from app.core.config import get_settings
+from app.rag.retriever import search_docs
 from app.tools.code_tools import grep_code, list_dir, read_file_lines
 
 CODE_TOOLS_SCHEMA: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_docs",
+            "description": (
+                "对仓库文档（docs/、README）与源码切片进行向量 + BM25 混合语义检索并精排。"
+                "概念原理、使用指南与模糊问题优先调 search_docs；"
+                "精确符号定义与调用链追踪配合 grep_code 和 read_file_lines。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "自然语言问题或技术检索关键词",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "返回最相关切片数（1~10），默认 5",
+                        "default": 5,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -98,7 +128,8 @@ CODE_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
 ]
 
-_TOOL_MAP: dict[str, Callable[..., str]] = {
+_TOOL_MAP: dict[str, Callable[..., Any]] = {
+    "search_docs": search_docs,
     "list_dir": list_dir,
     "read_file_lines": read_file_lines,
     "grep_code": grep_code,
@@ -106,7 +137,7 @@ _TOOL_MAP: dict[str, Callable[..., str]] = {
 
 
 async def execute_tool(name: str, arguments_json: str) -> str:
-    """解析 JSON 参数并在线程池中安全执行工具，统一捕获异常与超时。"""
+    """解析 JSON 参数并安全执行同步/异步工具，统一捕获异常与超时。"""
     func = _TOOL_MAP.get(name)
     if func is None:
         return f"Error: Unknown tool '{name}'"
@@ -122,8 +153,13 @@ async def execute_tool(name: str, arguments_json: str) -> str:
     args.pop("repo_root", None)
     settings = get_settings()
     try:
+        coro = (
+            func(**args)
+            if inspect.iscoroutinefunction(func)
+            else asyncio.to_thread(func, **args)
+        )
         return await asyncio.wait_for(
-            asyncio.to_thread(func, **args),
+            coro,
             timeout=settings.tool_timeout_seconds,
         )
     except TimeoutError:
@@ -131,5 +167,5 @@ async def execute_tool(name: str, arguments_json: str) -> str:
             f"Error: Tool '{name}' timed out after "
             f"{settings.tool_timeout_seconds}s"
         )
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OpenAIError, OSError) as exc:
         return f"Error: {exc}"

@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     target_repo_path: Path = Field(default=Path("./workspace/httpx"))
     sqlite_db_path: Path = Field(default=Path("./data/reposage.db"))
     qdrant_local_path: Path = Field(default=Path("./data/qdrant_data"))
+    bm25_corpus_path: Path = Field(default=Path("./data/bm25_corpus.json"))
+    qdrant_collection_name: str = Field(default="reposage_chunks")
 
     # Agent 护栏与防刷预算
     max_agent_steps: int = Field(default=6, ge=1, le=20)
@@ -63,6 +65,10 @@ class Settings(BaseSettings):
     @property
     def resolved_qdrant_path(self) -> Path:
         return self.resolve_path(self.qdrant_local_path)
+
+    @property
+    def resolved_bm25_corpus(self) -> Path:
+        return self.resolve_path(self.bm25_corpus_path)
 
 
 @lru_cache(maxsize=1)

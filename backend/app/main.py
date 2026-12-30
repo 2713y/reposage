@@ -8,13 +8,17 @@ from fastapi import FastAPI
 from app.api.chat import router as chat_router
 from app.core.config import get_settings
 from app.core.db import init_db
+from app.rag.retriever import close_retriever
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """应用启动时自动初始化 SQLite 数据库表与 WAL 模式。"""
+    """应用启动时初始化 SQLite，退出时释放本地 Qdrant 文件锁。"""
     await init_db()
-    yield
+    try:
+        yield
+    finally:
+        await close_retriever()
 
 
 def create_app() -> FastAPI:
