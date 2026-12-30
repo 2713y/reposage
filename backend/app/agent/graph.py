@@ -5,6 +5,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack
 from typing import Annotated, Any, Literal, TypedDict
 
 import aiosqlite
@@ -190,6 +191,8 @@ async def run_langgraph_agent_stream(
     session_id: str | None = None,
     max_steps: int | None = None,
     allowed_tools: list[str] | None = None,
+    *,
+    use_checkpoint: bool = True,
 ) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
     """执行 LangGraph Agent 并实时映射产出统一流式事件元组。"""
     started = time.perf_counter()
@@ -203,9 +206,6 @@ async def run_langgraph_agent_stream(
     )
 
     thread_id = session_id or uuid.uuid4().hex
-    cp_path = settings.resolved_checkpoint_db
-    cp_path.parent.mkdir(parents=True, exist_ok=True)
-
     ttft_ms: float | None = None
     prompt_tokens = 0
     completion_tokens = 0
@@ -217,7 +217,14 @@ async def run_langgraph_agent_stream(
     yield ("status", {"step": 0, "message": "正在分析问题..."})
 
     try:
-        async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as saver:
+        async with AsyncExitStack() as stack:
+            saver = None
+            if use_checkpoint:
+                cp_path = settings.resolved_checkpoint_db
+                cp_path.parent.mkdir(parents=True, exist_ok=True)
+                saver = await stack.enter_async_context(
+                    AsyncSqliteSaver.from_conn_string(str(cp_path))
+                )
             graph = build_agent_graph(checkpointer=saver)
             input_state: dict[str, Any] = {
                 "messages": [HumanMessage(content=question)],
