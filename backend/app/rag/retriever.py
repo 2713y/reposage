@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,8 +18,9 @@ from app.rag.tokenizer import tokenize_for_bm25
 
 _RRF_K = 60
 _RECALL_TOP_N = 20
-_RRF_TOP_N = 15
+_RRF_TOP_N = 20
 _RERANK_TIMEOUT_S = 5.0
+_MAX_CHUNKS_PER_FILE = 2
 
 _qdrant_lock = asyncio.Lock()
 _shared_qdrant: AsyncQdrantClient | None = None
@@ -150,6 +152,60 @@ async def _vector_search(
     ]
 
 
+def format_chunk_with_lines(chunk: Mapping[str, Any]) -> str:
+    """按真实 start_line 为检索切片逐行标注行号，并区分合成上下文前缀行。"""
+    content = str(chunk.get("content", ""))
+    raw_lines = content.splitlines()
+    if not raw_lines:
+        return ""
+
+    start_line = int(chunk.get("start_line", 1))
+    end_line = int(chunk.get("end_line", start_line))
+    real_span = end_line - start_line + 1
+    prefix_count = len(raw_lines) - real_span
+
+    formatted: list[str] = []
+    if 0 < real_span < len(raw_lines):
+        for line in raw_lines[:prefix_count]:
+            if line.strip():
+                formatted.append(f"[Context] {line}")
+        body_lines = raw_lines[prefix_count:]
+    else:
+        body_lines = raw_lines
+
+    for idx, line in enumerate(body_lines):
+        formatted.append(f"{start_line + idx:>4d} | {line}")
+    return "\n".join(formatted)
+
+
+def _select_diverse_top_k(
+    ordered: list[dict[str, Any]],
+    top_k: int,
+    max_per_file: int = _MAX_CHUNKS_PER_FILE,
+) -> list[dict[str, Any]]:
+    """限制单文件最多占 max_per_file 个名额；不足 top_k 时按分数顺延补齐。"""
+    selected: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    file_counts: dict[str, int] = {}
+
+    for item in ordered:
+        fpath = str(item.get("file_path", ""))
+        cnt = file_counts.get(fpath, 0)
+        if cnt < max_per_file:
+            selected.append(item)
+            file_counts[fpath] = cnt + 1
+            if len(selected) >= top_k:
+                return selected
+        else:
+            overflow.append(item)
+
+    for item in overflow:
+        selected.append(item)
+        if len(selected) >= top_k:
+            break
+    return selected
+
+
 async def _rerank_with_fallback(
     query: str,
     candidates: list[dict[str, Any]],
@@ -160,7 +216,7 @@ async def _rerank_with_fallback(
     settings = get_settings()
     if not settings.rerank_api_key or "your_" in settings.rerank_api_key:
         logger.warning("RERANK_API_KEY not configured; falling back to RRF results")
-        return candidates[:top_k]
+        return _select_diverse_top_k(candidates, top_k)
 
     try:
         async with httpx.AsyncClient(timeout=_RERANK_TIMEOUT_S) as client:
@@ -171,14 +227,14 @@ async def _rerank_with_fallback(
                     "model": settings.rerank_model,
                     "query": query,
                     "documents": [item["content"] for item in candidates],
-                    "top_n": min(top_k, len(candidates)),
+                    "top_n": len(candidates),
                 },
             )
             resp.raise_for_status()
             payload = resp.json()
     except (httpx.HTTPError, TimeoutError, ValueError) as exc:
         logger.warning("Rerank failed, falling back to RRF results: {}", exc)
-        return candidates[:top_k]
+        return _select_diverse_top_k(candidates, top_k)
 
     raw_results = payload.get("results") or []
     reranked: list[dict[str, Any]] = []
@@ -193,10 +249,9 @@ async def _rerank_with_fallback(
             seen.add(idx)
             score = float(item.get("relevance_score", candidates[idx]["score"]))
             reranked.append({**candidates[idx], "score": score})
-            if len(reranked) >= top_k:
-                break
 
-    return reranked or candidates[:top_k]
+    ordered = reranked or candidates
+    return _select_diverse_top_k(ordered, top_k)
 
 
 async def retrieve_chunks(
@@ -305,5 +360,5 @@ async def search_docs(query: str, top_k: int = 5) -> str:
             f"[{idx}] [{item['file_path']}:{item['start_line']}-{item['end_line']}] "
             f"({item['source_type']} | {item['symbol']} | score={item['score']:.4f})"
         )
-        blocks.append(f"{header}\n{item['content']}")
+        blocks.append(f"{header}\n{format_chunk_with_lines(item)}")
     return "\n\n---\n\n".join(blocks)

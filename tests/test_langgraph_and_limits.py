@@ -125,6 +125,19 @@ def test_audit_citations_true_and_false_references() -> None:
     assert "Access denied" in c4["reason"]
 
 
+def test_audit_citations_disambiguates_unique_bare_filename() -> None:
+    answer = (
+        "AsyncClient 定义见 httpx/_client.py:1307（下文简写 _client.py:1307），\n"
+        "HTTPTransport 异常处理在 default.py:98。"
+    )
+    report = audit_citations(answer)
+
+    assert report["verified_count"] == 2
+    assert report["unverified_count"] == 0
+    files = [c["file_path"] for c in report["citations"]]
+    assert files == ["httpx/_client.py", "httpx/_transports/default.py"]
+
+
 async def test_langgraph_three_nodes_and_checkpoint_memory(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

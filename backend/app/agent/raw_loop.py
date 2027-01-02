@@ -15,8 +15,11 @@ _SYSTEM_PROMPT = (
     "概念原理、使用指南与模糊问题优先调 search_docs；"
     "精确符号定义与调用链追踪配合 grep_code 定位行号，再用 read_file_lines 读取上下文；"
     "仅在目录结构不明时用 list_dir。"
-    "回答必须严格基于工具返回的真实代码或文档证据，明确指出文件相对路径和行号"
-    "（例如 httpx/_config.py:246 或 docs/http2.md:20-35），"
+    "回答必须严格基于工具返回的真实代码或文档证据；"
+    "引用文件与行号时必须写出相对于仓库根目录的完整相对路径"
+    "（例如 httpx/_client.py:650、httpx/_transports/default.py:98、"
+    "docs/http2.md:20-35），严禁省略目录前缀只写裸文件名"
+    "（禁止写 _client.py:650 或 default.py:98），"
     "严禁猜测或编造未读取到的内容。"
 )
 

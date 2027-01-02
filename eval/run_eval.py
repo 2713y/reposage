@@ -21,7 +21,11 @@ from openai import (
 from app.agent.citation import audit_citations
 from app.agent.graph import run_langgraph_agent_stream
 from app.core.config import PROJECT_ROOT, get_settings
-from app.rag.retriever import close_retriever, retrieve_chunks
+from app.rag.retriever import (
+    close_retriever,
+    format_chunk_with_lines,
+    retrieve_chunks,
+)
 from app.tools.sandbox import resolve_repo_root, safe_resolve_path
 
 ALL_MODES: tuple[str, ...] = (
@@ -77,7 +81,11 @@ _REFUSAL_PHRASES: tuple[str, ...] = (
 
 _RAG_SYSTEM_PROMPT = (
     "你是 RepoSage 源码与技术文档排障助手。"
-    "请严格依据下方检索到的仓库上下文回答问题，并附上真实的 `file_path:line` 引用；"
+    "请严格依据下方带真实行号的仓库上下文回答问题；"
+    "引用文件与行号时必须写出完整相对路径与上下文中的真实行号"
+    "（例如 httpx/_config.py:246 或 docs/http2.md:19-52），"
+    "严禁省略目录前缀只写裸文件名（禁止写 _client.py:650 或 default.py:98），"
+    "也禁止自己手数或猜行号；"
     "若检索上下文中没有包含用户询问的功能实现，请直接明确说明仓库未内置或未找到该功能，"
     "严禁猜测或编造不存在的文件路径、行号或 API。"
 )
@@ -175,7 +183,8 @@ async def _eval_single_rag_item(
 
     if chunks:
         ctx_blocks = [
-            f"[{c['file_path']}:{c['start_line']}-{c['end_line']}]\n{c['content']}"
+            f"[{c['file_path']}:{c['start_line']}-{c['end_line']}]\n"
+            f"{format_chunk_with_lines(c)}"
             for c in chunks
         ]
         context_text = "\n\n---\n\n".join(ctx_blocks)
@@ -441,8 +450,17 @@ def _pct(val: float) -> str:
     return f"{val * 100:.1f}%"
 
 
-def render_report_markdown(report_data: dict[str, Any]) -> str:
-    """将评测结果格式化为结构化 Markdown 复盘报告。"""
+def _delta_pct(old: float, new: float) -> str:
+    diff = (new - old) * 100
+    sign = "+" if diff > 0 else ""
+    return f"{old * 100:.1f}% → {new * 100:.1f}% ({sign}{diff:.1f}pp)"
+
+
+def render_report_markdown(
+    report_data: dict[str, Any],
+    baseline_data: dict[str, Any] | None = None,
+) -> str:
+    """将评测结果格式化为结构化 Markdown 复盘报告（含 Round 1 vs Round 2 对比）。"""
     modes: list[str] = report_data["modes"]
     summaries: dict[str, dict[str, Any]] = report_data["summary"]
     results_by_mode: dict[str, list[dict[str, Any]]] = report_data["results"]
@@ -454,7 +472,7 @@ def render_report_markdown(report_data: dict[str, Any]) -> str:
         f"- **目标仓库**: `workspace/httpx`（共 {report_data['dataset_size']} 题）",
         f"- **LLM 模型**: `{report_data['llm_model']}`",
         "",
-        "## 1. 总体指标对比总表",
+        "## 1. 总体指标对比总表（Round 2）",
         "",
         (
             "| Mode | File Hit Rate | Keypoint Accuracy | Out-of-Repo Refusal | "
@@ -476,7 +494,73 @@ def render_report_markdown(report_data: dict[str, Any]) -> str:
             f"{halluc_cell} | {s['avg_latency_ms']:.1f} | {s['avg_tokens']:.0f} |"
         )
 
-    lines.extend(["", "## 2. 5 类工程场景分项对比", ""])
+    sec_idx = 2
+    base_summaries = (baseline_data or {}).get("summary", {})
+    if base_summaries and any(m in base_summaries for m in modes):
+        lines.extend(
+            [
+                "",
+                f"## {sec_idx}. Round 1 (Baseline) vs Round 2 (Optimized) 量化提升对比",
+                "",
+                (
+                    "| Mode | Keypoint Accuracy (R1 → R2) | "
+                    "Out-of-Repo Refusal (R1 → R2) | "
+                    "Citation Hallucination (R1 → R2) | Avg Latency ms (R1 → R2) |"
+                ),
+                "| :--- | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for mode in modes:
+            b = base_summaries.get(mode)
+            s = summaries[mode]
+            if not b:
+                continue
+            kp_cmp = _delta_pct(b["keypoint_accuracy"], s["keypoint_accuracy"])
+            ref_cmp = _delta_pct(
+                b["out_of_repo_refusal_accuracy"],
+                s["out_of_repo_refusal_accuracy"],
+            )
+            hal_cmp = _delta_pct(
+                b["citation_hallucination_rate"],
+                s["citation_hallucination_rate"],
+            )
+            lines.append(
+                f"| `{mode}` | {kp_cmp} | {ref_cmp} | {hal_cmp} | "
+                f"{b['avg_latency_ms']:.1f} → {s['avg_latency_ms']:.1f} |"
+            )
+        lines.extend(
+            [
+                "",
+                "### 3 个真实 Bad Case 定位与修复复盘",
+                "",
+                (
+                    "1. **裸文件名引用假阳性（`q21`/`q22`/`q27`）**：Round 1 中模型在长回答中简写"
+                    "`default.py:98`、`_client.py:1654`、`_auth.py:109`、`_multipart.py:70`，"
+                    "导致合法引用被 `audit_citations` 误判为 `File not found`，并连带使 "
+                    "`agent_hybrid_full` 在 `q27` 拒答失分（80.0%）。优化后在 3 处 System Prompt "
+                    "强约束必须输出完整相对路径，同时在 `citation.py` 对全局唯一裸文件名自动消歧"
+                    "并去重。"
+                ),
+                (
+                    "2. **RAG 上下文无行号引发手数 `+2` 越界（`q08`）**：Round 1 中 `chunker.py` "
+                    "拼接的面包屑标题和空行占据了顶部 2 行，单轮 RAG 模型从块首数行号把仅 13 行的 "
+                    "`docs/advanced/resource-limits.md` 误引为 `15-17` 行。优化后新增 "
+                    "`format_chunk_with_lines()` 为检索片段区分 `[Context]` 前缀与真实行号，"
+                    "直接喂给模型可精确引用的 `行号 | 内容`。"
+                ),
+                (
+                    "3. **Rerank 单文件霸榜挤掉跨文件答案（`q02`/`q13`）**：Round 1 中 "
+                    "`_rerank_with_fallback` 仅从 `/v1/rerank` 取 `top_n=5`，在 `q13` 上 Top-5 "
+                    "全被 `httpx/_client.py` 占满从而漏掉 `httpx/_exceptions.py` 中的 "
+                    "`RequestError`。优化后将 RRF 候选池扩至 Top-20 进行全量精排，并通过 "
+                    "`_select_diverse_top_k()` 限制单文件最多占 2 个名额（不足时顺延补齐）。"
+                ),
+            ]
+        )
+        sec_idx += 1
+
+    lines.extend(["", f"## {sec_idx}. 5 类工程场景分项对比", ""])
+    sec_idx += 1
     for cat in CATEGORIES:
         has_cat = any(
             cat in summaries[m].get("by_category", {}) for m in modes
@@ -518,7 +602,7 @@ def render_report_markdown(report_data: dict[str, Any]) -> str:
                 )
         lines.append("")
 
-    lines.extend(["## 3. 典型失败 Bad Cases 明细", ""])
+    lines.extend([f"## {sec_idx}. 典型失败 Bad Cases 明细", ""])
     bad_rows: list[str] = []
     for mode in modes:
         for r in results_by_mode[mode]:
@@ -640,12 +724,25 @@ async def run_evaluation(
         "results": results_by_mode,
     }
 
+    baseline_data: dict[str, Any] | None = None
+    round1_file = output_json.parent / "results_round1.json"
+    if round1_file.is_file() and output_json.resolve() != round1_file.resolve():
+        with contextlib.suppress(json.JSONDecodeError, OSError):
+            loaded_base = json.loads(round1_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_base, dict) and loaded_base.get("dataset_size") == len(
+                dataset
+            ):
+                baseline_data = loaded_base
+
     output_json.parent.mkdir(parents=True, exist_ok=True)
     output_json.write_text(
         json.dumps(report_data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    output_md.write_text(render_report_markdown(report_data), encoding="utf-8")
+    output_md.write_text(
+        render_report_markdown(report_data, baseline_data=baseline_data),
+        encoding="utf-8",
+    )
     return report_data
 
 

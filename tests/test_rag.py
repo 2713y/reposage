@@ -12,7 +12,13 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 
 from app.core.config import get_settings
 from app.rag.chunker import chunk_markdown_file, chunk_python_file
-from app.rag.retriever import close_retriever, retrieve_chunks, search_docs
+from app.rag.retriever import (
+    _select_diverse_top_k,
+    close_retriever,
+    format_chunk_with_lines,
+    retrieve_chunks,
+    search_docs,
+)
 from app.rag.tokenizer import tokenize_for_bm25
 
 
@@ -254,3 +260,43 @@ async def test_retrieve_chunks_rrf_rerank_and_fallback(
         await close_retriever()
         await qdrant.close()
         get_settings.cache_clear()
+
+
+def test_format_chunk_with_lines_and_diverse_top_k() -> None:
+    md_chunk = {
+        "start_line": 1,
+        "end_line": 3,
+        "content": "# Limits\n\nline one\nline two\nline three",
+    }
+    md_text = format_chunk_with_lines(md_chunk)
+    assert md_text.splitlines() == [
+        "[Context] # Limits",
+        "   1 | line one",
+        "   2 | line two",
+        "   3 | line three",
+    ]
+
+    py_chunk = {
+        "start_line": 635,
+        "end_line": 636,
+        "content": "# class AsyncClient(BaseClient):\ndef __init__(self):\n    pass",
+    }
+    py_text = format_chunk_with_lines(py_chunk)
+    assert py_text.splitlines() == [
+        "[Context] # class AsyncClient(BaseClient):",
+        " 635 | def __init__(self):",
+        " 636 |     pass",
+    ]
+
+    candidates = [
+        {"chunk_id": "a1", "file_path": "a.py", "score": 0.99},
+        {"chunk_id": "a2", "file_path": "a.py", "score": 0.95},
+        {"chunk_id": "a3", "file_path": "a.py", "score": 0.90},
+        {"chunk_id": "b1", "file_path": "b.py", "score": 0.85},
+        {"chunk_id": "c1", "file_path": "c.py", "score": 0.80},
+    ]
+    picked = _select_diverse_top_k(candidates, top_k=4, max_per_file=2)
+    assert [c["chunk_id"] for c in picked] == ["a1", "a2", "b1", "c1"]
+
+    picked_fill = _select_diverse_top_k(candidates[:4], top_k=4, max_per_file=2)
+    assert [c["chunk_id"] for c in picked_fill] == ["a1", "a2", "b1", "a3"]

@@ -12,7 +12,7 @@ __pycache__/
 data/
 qdrant_data/
 workspace/
-eval/results.json
+eval/results*.json
 *.db
 *.sqlite3
 

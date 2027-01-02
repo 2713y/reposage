@@ -10,6 +10,36 @@ _CITATION_RE = re.compile(
     r"([A-Za-z0-9_./-]+\.(?:py|md|toml|txt)):(\d+)(?:-(\d+))?"
 )
 _MAX_SNIPPET_LINES = 5
+_IGNORED_DIRS = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+}
+_ALLOWED_SUFFIXES = {".py", ".md", ".toml", ".txt"}
+
+
+def _build_repo_file_index(root: Path) -> list[str]:
+    rel_paths: list[str] = []
+    if not root.is_dir():
+        return rel_paths
+
+    def _walk(cur: Path) -> None:
+        for entry in sorted(cur.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.name not in _IGNORED_DIRS:
+                    _walk(entry)
+            elif entry.is_file() and entry.suffix.lower() in _ALLOWED_SUFFIXES:
+                rel_paths.append(entry.relative_to(root).as_posix())
+
+    _walk(root)
+    return rel_paths
 
 
 def audit_citations(
@@ -18,7 +48,9 @@ def audit_citations(
     """提取回答中的 file:line[-end] 引用，核验存在性与行号范围并截取真实片段。"""
     root = resolve_repo_root(repo_root)
     line_cache: dict[Path, list[str]] = {}
+    repo_index: list[str] | None = None
     seen: set[tuple[str, int, int]] = set()
+    resolved_seen: set[tuple[str, int, int]] = set()
     citations: list[dict[str, Any]] = []
     verified_count = 0
     unverified_count = 0
@@ -66,10 +98,34 @@ def audit_citations(
             continue
 
         if not target.is_file():
-            item["reason"] = f"File not found: {raw_path}"
-            unverified_count += 1
-            citations.append(item)
+            if repo_index is None:
+                repo_index = _build_repo_file_index(root)
+            norm_raw = raw_path.replace("\\", "/").lstrip("./")
+            matches = [
+                rel
+                for rel in repo_index
+                if rel == norm_raw or rel.endswith(f"/{norm_raw}")
+            ]
+            if len(matches) == 1:
+                target = (root / matches[0]).resolve()
+            elif len(matches) > 1:
+                item["reason"] = (
+                    f"Ambiguous path '{raw_path}' matches {len(matches)} files"
+                )
+                unverified_count += 1
+                citations.append(item)
+                continue
+            else:
+                item["reason"] = f"File not found: {raw_path}"
+                unverified_count += 1
+                citations.append(item)
+                continue
+
+        resolved_rel = target.relative_to(root).as_posix()
+        resolved_key = (resolved_rel, start_line, end_line)
+        if resolved_key in resolved_seen:
             continue
+        resolved_seen.add(resolved_key)
 
         if target not in line_cache:
             line_cache[target] = target.read_text(
@@ -87,7 +143,7 @@ def audit_citations(
             continue
 
         preview_end = min(end_line, start_line + _MAX_SNIPPET_LINES - 1)
-        item["file_path"] = target.relative_to(root).as_posix()
+        item["file_path"] = resolved_rel
         item["verified"] = True
         item["snippet"] = "\n".join(
             f"{ln:>4d} | {lines[ln - 1]}"
